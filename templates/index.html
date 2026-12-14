@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SouqNile — Cloud Prototype</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; background: #f8fafc; color: #0f172a; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .product img { width: 100%; height: 150px; object-fit: cover; border-radius: 6px; }
+    button { cursor: pointer; padding: 8px 12px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; }
+    button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
+    input, select { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; margin-right: 6px; margin-bottom: 6px; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 13px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { border-bottom: 1px solid #e2e8f0; padding: 8px; text-align: left; }
+  </style>
+</head>
+<body>
+  <h1>SouqNile Storefront & Cloud Controls Demo</h1>
+
+  <div class="card">
+    <h3>1. Account & Demo Seed</h3>
+    <button class="primary" onclick="seedDemo()">Seed Demo Users & Products</button>
+    <button onclick="quickLogin('manager@souqnile.test')">Login: Manager</button>
+    <button onclick="quickLogin('support@souqnile.test')">Login: Support</button>
+    <button onclick="quickLogin('nadia@souqnile.test')">Login: Nadia (Customer)</button>
+    <button onclick="quickLogin('tarek@souqnile.test')">Login: Tarek (Customer)</button>
+    <button onclick="logout()">Logout</button>
+    <p id="sessionInfo">Loading session...</p>
+  </div>
+
+  <div class="card">
+    <h3>2. Product Catalog (Photos Served via External/Object Storage URL)</h3>
+    <div id="productsGrid" class="grid"></div>
+  </div>
+
+  <div class="card">
+    <h3>3. Idempotent Checkout</h3>
+    <select id="orderProduct"></select>
+    <input id="custName" placeholder="Full Name" value="Nadia Shopper" />
+    <input id="custPhone" placeholder="Phone (e.g. 01012345678)" value="01012345678" />
+    <input id="custAddress" placeholder="Street, District, Cairo" value="14 Road 9, Maadi, Cairo" />
+    <br />
+    <input id="idemKey" style="width: 280px;" placeholder="Idempotency-Key" />
+    <button onclick="newIdemKey()">New Request ID</button>
+    <button class="primary" onclick="placeOrder()">Submit Order (Test Retry with Same Key)</button>
+  </div>
+
+  <div class="card">
+    <h3>4. Orders View (Filtered by Customer / Masked for Support)</h3>
+    <button onclick="loadOrders()">Refresh Orders</button>
+    <div id="ordersTable"></div>
+  </div>
+
+  <div class="card">
+    <h3>5. Price Audit Log (Manager / Admin)</h3>
+    <button onclick="loadAudit()">Refresh Audit Log</button>
+    <div id="auditTable"></div>
+  </div>
+
+  <div class="card">
+    <h3>API Response Output</h3>
+    <pre id="output">Ready.</pre>
+  </div>
+
+  <script>
+    function showOut(data) {
+      document.getElementById("output").textContent = JSON.stringify(data, null, 2);
+    }
+
+    function newIdemKey() {
+      const key = "req-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+      document.getElementById("idemKey").value = key;
+    }
+
+    async function seedDemo() {
+      const res = await fetch("/api/seed", { method: "POST" });
+      showOut(await res.json());
+      await loadProducts();
+    }
+
+    async function quickLogin(email) {
+      const res = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password: "Pass123!" })
+      });
+      const data = await res.json();
+      showOut(data);
+      await refreshSession();
+      await loadOrders();
+    }
+
+    async function logout() {
+      await fetch("/api/logout", { method: "POST" });
+      await refreshSession();
+      document.getElementById("ordersTable").innerHTML = "";
+    }
+
+    async function refreshSession() {
+      const res = await fetch("/api/session");
+      const data = await res.json();
+      const el = document.getElementById("sessionInfo");
+      if (data.user) {
+        el.textContent = `Signed in as ${data.user.name} (${data.user.email}) — Role: ${data.user.role.toUpperCase()}`;
+      } else {
+        el.textContent = "Not signed in.";
+      }
+    }
+
+    async function loadProducts() {
+      const res = await fetch("/api/products");
+      const data = await res.json();
+      const grid = document.getElementById("productsGrid");
+      const select = document.getElementById("orderProduct");
+      grid.innerHTML = "";
+      select.innerHTML = "";
+
+      for (const p of data.products || []) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = `${p.name} — EGP ${p.price}`;
+        select.appendChild(opt);
+
+        const card = document.createElement("div");
+        card.className = "card product";
+        card.innerHTML = `
+          <img src="${p.image_url}" alt="${p.name}" />
+          <h4>${p.name}</h4>
+          <p>${p.description}</p>
+          <p><strong>Price: EGP <span id="price-${p.id}">${p.price}</span></strong></p>
+          <input type="number" step="0.01" id="newPrice-${p.id}" placeholder="New price" style="width:110px;" />
+          <button onclick="updatePrice(${p.id})">Update Price</button>
+        `;
+        grid.appendChild(card);
+      }
+    }
+
+    async function updatePrice(productId) {
+      const val = document.getElementById(`newPrice-${productId}`).value;
+      const res = await fetch(`/api/products/${productId}/price`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ price: val })
+      });
+      const data = await res.json();
+      showOut({ status: res.status, body: data });
+      await loadProducts();
+      await loadAudit();
+    }
+
+    async function placeOrder() {
+      const key = document.getElementById("idemKey").value.trim();
+      const res = await fetch("/api/orders", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": key
+        },
+        body: JSON.stringify({
+          product_id: Number(document.getElementById("orderProduct").value),
+          customer_name: document.getElementById("custName").value,
+          phone: document.getElementById("custPhone").value,
+          address: document.getElementById("custAddress").value
+        })
+      });
+      const data = await res.json();
+      showOut({ status: res.status, body: data });
+      await loadOrders();
+    }
+
+    async function loadOrders() {
+      const res = await fetch("/api/orders");
+      const data = await res.json();
+      const container = document.getElementById("ordersTable");
+      if (!res.ok) {
+        container.innerHTML = `<p>${data.error}</p>`;
+        return;
+      }
+      const rows = (data.orders || []).map(o => `
+        <tr>
+          <td>#${o.id}</td>
+          <td>${o.product_name}</td>
+          <td>EGP ${o.total_price}</td>
+          <td>${o.customer_name}</td>
+          <td>${o.phone}</td>
+          <td>${o.address}</td>
+          <td>${o.status}</td>
+        </tr>
+      `).join("");
+      container.innerHTML = `
+        <table>
+          <thead><tr><th>ID</th><th>Item</th><th>Total</th><th>Customer</th><th>Phone</th><th>Address</th><th>Status</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+    }
+
+    async function loadAudit() {
+      const res = await fetch("/api/audit-logs");
+      const data = await res.json();
+      if (!res.ok) return;
+      const rows = (data.logs || []).map(l => `
+        <tr>
+          <td>#${l.id}</td>
+          <td>${l.product_name}</td>
+          <td>${l.old_price}</td>
+          <td>${l.new_price}</td>
+          <td>${l.changed_by_name}</td>
+          <td>${l.changed_at}</td>
+        </tr>
+      `).join("");
+      document.getElementById("auditTable").innerHTML = `
+        <table>
+          <thead><tr><th>Log</th><th>Product</th><th>Old</th><th>New</th><th>By</th><th>Time</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+    }
+
+    newIdemKey();
+    refreshSession();
+    loadProducts();
+    loadOrders();
+    loadAudit();
+  </script>
+</body>
+</html>
